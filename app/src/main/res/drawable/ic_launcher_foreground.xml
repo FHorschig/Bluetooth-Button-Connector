@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bluetooth symbol in center -->
+    <path
+        android:pathData="M46,38 L62,50 L54,54 L62,58 L46,70 M54,32 L54,76"
+        android:strokeWidth="4"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Radio wave arcs -->
+    <path
+        android:pathData="M70,42 C75,47 75,61 70,66"
+        android:strokeWidth="3.5"
+        android:strokeColor="#7DD3FC"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M38,42 C33,47 33,61 38,66"
+        android:strokeWidth="3.5"
+        android:strokeColor="#7DD3FC"
+        android:strokeLineCap="round" />
+</vector>
