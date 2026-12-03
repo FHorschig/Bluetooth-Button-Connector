@@ -1,9 +1,13 @@
 package com.antigravity.blemonitor.util
 
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 
 class RelativeTimeFormatterTest {
+    @get:Rule
+    val timeout: Timeout = Timeout.millis(1_000)
 
     private val base = 1_700_000_000_000L
 

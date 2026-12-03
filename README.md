@@ -88,6 +88,7 @@ An Android app (Kotlin + Jetpack Compose + Material 3) that turns physical Bluet
 ### 1. Toolchain & Build Requirements
 
 - **Language / UI:** Kotlin `1.9.24`, Jetpack Compose (`compose-bom:2024.06.00`), Material 3, Android Gradle Plugin `8.5.2`, Gradle `8.8`
+- **Code Quality Tooling:** `ktlint` (`org.jlleitschuh.gradle.ktlint:12.1.1` + `.editorconfig`), `detekt` (`1.23.6` + `config/detekt/detekt.yml`), Kotlin `-Werror` (`allWarningsAsErrors = true`), Android Lint, and `CodeLimitsTest` (zero baselines; see [AGENTS.md](AGENTS.md))
 - **JDK:** Java 17+ (`sourceCompatibility` / `targetCompatibility` = `JavaVersion.VERSION_17`)
 - **Android SDK:** `compileSdk = 35`, `minSdk = 26`, `targetSdk = 35`
 - **Repositories:** `google()`, `mavenCentral()`, and `maven("https://jitpack.io")` (required for `com.github.50ButtonsEach:flic2lib-android:2.1.1`)
@@ -96,11 +97,16 @@ An Android app (Kotlin + Jetpack Compose + Material 3) that turns physical Bluet
   sdk.dir=/opt/android-sdk
   ```
 
-### 2. Build, Test & Verification Commands
+### 2. Build, Quality Gate & Verification Commands
+
+All contributions must satisfy the mechanically enforced maintainability guidelines in [AGENTS.md](AGENTS.md) (`≤ 250` lines/file, `≤ 100` chars/line, complexity `≤ 6`, nesting `≤ 3`, `≤ 5` parameters, offline `< 1 s` unit tests, zero baselines):
 
 ```bash
-# Run all JVM unit tests and build the debug APK
-gradle testDebugUnitTest assembleDebug --no-daemon
+# Mandatory Definition-of-Done Gate (ktlint + detekt + JVM unit tests + Android lint + debug APK)
+gradle qualityGate --no-daemon
+
+# Auto-format Kotlin files with ktlint
+gradle ktlintFormat --no-daemon
 
 # Output APK path:
 # app/build/outputs/apk/debug/app-debug.apk
@@ -114,53 +120,85 @@ $ANDROID_HOME/build-tools/35.0.0/aapt2 dump badging app/build/outputs/apk/debug/
 
 ---
 
-### 3. Architecture & File Map
+### 3. Architecture & File Map (Pure Core / Imperative Shell)
 
 ```text
+config/detekt/detekt.yml              # Zero-baseline static analysis rules
+.editorconfig                         # ktlint formatting & 100-char line width
+AGENTS.md                             # Mandatory engineering & code quality guidelines
+
 app/src/main/java/com/antigravity/blemonitor/
 ├── BleMonitorApplication.kt          # Initializes Flic2Controller on process start
-├── MainActivity.kt                   # Compose navigation host & core screens:
-│                                     #   EventsHomeScreen, EventPayloadDetailScreen,
-│                                     #   ScannerScreen, ConfigureWatchScreen, WatchedDevicesScreen
+├── MainActivity.kt                   # Thin ComponentActivity lifecycle host (~80 lines)
 ├── data/
-│   ├── Models.kt                     # DeviceProfile, ButtonActionType, ButtonActionConfig,
-│   │                                 #   availableTriggerEvents(), WatchedDevice, BleRecordedEvent,
-│   │                                 #   BTHomeDecoded, Toggl models
-│   └── MonitorStorage.kt             # Thread-safe atomic JSON persistence:
-│                                     #   watched_devices_v1.json, recorded_events_v1.json
+│   ├── DeviceModels.kt               # DeviceProfile, ButtonActionConfig, WatchedDevice, BleRecordedEvent
+│   ├── TogglModels.kt                # Toggl models, BTHomeDecoded, typed event input records
+│   ├── WatchedDeviceCodec.kt         # Pure JSON codec + v1.4/v1.5 -> v1.6 eventActions migration
+│   ├── RecordedEventCodec.kt         # Pure JSON codec for recorded events & payload snapshots
+│   ├── EventRecordFactory.kt         # Pure burst deduplication & event record construction
+│   └── MonitorStorage.kt             # Thread-safe persistence shell (injectable filesDir/clock)
 ├── ble/
-│   ├── BleScannerManager.kt          # Manual foreground BLE scanner + permission/BT checks
-│   ├── BackgroundScanController.kt   # Hardware-filtered PendingIntent scan registration
-│   │                                 #   (SCAN_MODE_LOW_POWER & SCAN_MODE_BALANCED)
+│   ├── BackgroundScanPlanner.kt      # Pure passive scan filtering, UUID normalization & summaries
+│   ├── ScanFilterBuilder.kt          # Android hardware ScanFilter builder
+│   ├── BackgroundScanController.kt   # PendingIntent BLE scan registration shell
 │   ├── BleBackgroundScanReceiver.kt  # BroadcastReceiver for PendingIntent BLE scan results
-│   ├── BootAndBluetoothReceiver.kt   # Re-arms passive scans & Flic 2 links on BOOT_COMPLETED,
-│   │                                 #   MY_PACKAGE_REPLACED, and BluetoothAdapter.STATE_ON
+│   ├── BootAndBluetoothReceiver.kt   # Re-arms passive scans & Flic 2 links on boot/update/BT on
+│   ├── BleScannerManager.kt          # Manual foreground BLE scanner + permission/BT checks
 │   └── EventNotifier.kt              # 5-second auto-dismissing heads-up notifications
 ├── flic/
-│   ├── Flic2Controller.kt            # Embedded flic2lib-android manager: pairing wizard, GATT
-│   │                                 #   connection lifecycle, click & down/up event routing
-│   ├── Flic2ForegroundService.kt     # On-demand connectedDevice FGS (runs only when Flic 2 active)
-│   └── Flic2TimeUtil.kt              # Pure-Kotlin queued timestamp math & click/edge formatters
+│   ├── Flic2Models.kt                # Flic 2 state models & pure scan error formatter
+│   ├── Flic2TimeUtil.kt              # Pure queued timestamp math & click/edge label formatters
+│   ├── Flic2EventDispatcher.kt       # Authenticated Flic 2 click/edge event routing
+│   ├── Flic2PairingManager.kt        # Interactive pairing scan wizard & auto-registration
+│   ├── Flic2StatusHelper.kt          # Status mapping, FGS sync & listener factory
+│   ├── Flic2Controller.kt            # Thin Flic2Manager GATT coordinator
+│   └── Flic2ForegroundService.kt     # On-demand connectedDevice FGS (only when Flic 2 active)
 ├── toggl/
-│   ├── TogglActionHandler.kt         # Resolves per-press ButtonActionConfig & enqueues ops
-│   ├── TogglApiClient.kt             # Zero-dependency HTTPS client for Toggl Track API v9
-│   ├── TogglQueueStore.kt            # Persistent offline queue + TogglQueueReducer
-│   └── TogglSyncWorker.kt            # WorkManager CoroutineWorker (NetworkType.CONNECTED)
+│   ├── TogglQueueReducer.kt          # Pure offline queue state transitions & duration formatting
+│   ├── TogglJsonCodec.kt             # Pure JSON codec for Toggl config & offline queue
+│   ├── TogglQueueStore.kt            # Persistent offline queue store (injectable filesDir)
+│   ├── TogglHttpTransport.kt         # Injectable HTTP transport boundary + URLConnection adapter
+│   ├── TogglApiParser.kt             # Pure ISO-8601 UTC & JSON request/response parsers
+│   ├── TogglApiClient.kt             # Injectable TogglApiService + default singleton facade
+│   ├── TogglActionHandler.kt         # Pure press-to-action resolution & enqueue shell
+│   ├── TogglSyncEngine.kt            # Injectable FIFO queue drain engine (100% offline-testable)
+│   └── TogglSyncWorker.kt            # Thin WorkManager CoroutineWorker shell
 ├── ui/
-│   ├── BleMonitorViewModel.kt        # Shared StateFlow VM + 250ms scan coalescing / 1s clock tick
-│   ├── FlicUi.kt                     # Flic2PairingDialog, Flic2ConnectionBadge, combined status
-│   ├── TogglUi.kt                    # TogglStatusStrip, ButtonActionsSection, TogglSettingsScreen
-│   └── theme/Theme.kt                # Material 3 color schemes & typography
+│   ├── BleMonitorState.kt            # BleMonitorUiState, AppScreen & pure ScanSnapshotReducer
+│   ├── BleMonitorViewModel.kt        # Shared StateFlow VM + foreground ticker
+│   ├── ForegroundScanCoordinator.kt  # Foreground scan coalescing, search & sorting coordinator
+│   ├── TogglAccountCoordinator.kt    # Toggl account connection, workspace & sync coordinator
+│   ├── FlicPairingCoordinator.kt     # Flic 2 pairing UI coordinator
+│   ├── BleMonitorApp.kt              # Compose navigation host & permission launchers
+│   ├── AppRoutes.kt                  # Scanner, ConfigureWatch & WatchedDevices route bindings
+│   ├── presentation/UiFormatters.kt  # Pure UI summary, chip, queue & event formatters
+│   ├── components/                   # Reusable stateless Compose widgets & cards
+│   ├── screens/                      # Modular Compose screens + ConfigureWatchFormLogic
+│   └── theme/Theme.kt                # Material 3 color schemes
 └── util/
-    ├── PayloadParser.kt              # TLV zero-trimming, BTHome v2 decoder, profile classifier
-    └── RelativeTimeFormatter.kt      # Relative time formatting (seconds through years)
+    ├── AppLogger.kt                  # JVM-test-safe wrapper over android.util.Log
+    ├── AtomicFileStore.kt            # Shared atomic temp-file UTF-8 persistence
+    ├── HexCodec.kt                   # Pure hex conversion, dump formatting & TLV trimming
+    ├── BtHomeDecoder.kt              # Pure BTHome v2 frame decoder
+    ├── BtHomeObjectDecoders.kt       # Pure BTHome v2 object decoder registry
+    ├── PayloadClassifier.kt          # Pure profile auto-detection & event classification
+    ├── RuleMatcher.kt                # Pure watched-rule filter matcher
+    ├── PayloadParser.kt              # Slim facade + ScanResult adapter
+    └── RelativeTimeFormatter.kt      # Pure relative time formatting (seconds through years)
 
 app/src/test/java/com/antigravity/blemonitor/
-├── flic/Flic2TimeUtilTest.kt
-├── toggl/TogglQueueLogicTest.kt
+├── CodeLimitsTest.kt                 # Enforces <= 250 lines/file, <= 100 chars/line, function limits
+├── ble/BackgroundScanPlannerTest.kt  # Passive scan planner, UUID normalization & EventNotifier tests
+├── data/MonitorStorageTest.kt        # TemporaryFolder persistence, migration & dedup tests
+├── flic/Flic2TimeUtilTest.kt         # Queued timestamp math, labels & Flic error/status tests
+├── toggl/
+│   ├── TogglApiClientTest.kt         # 100% offline TogglApiService tests via fake HTTP transport
+│   ├── TogglQueueLogicTest.kt        # Pure reducer & per-press action binding tests
+│   └── TogglSyncEngineTest.kt        # 100% offline FIFO queue drain & race-condition tests
+├── ui/UiPresentationTest.kt          # ScanSnapshotReducer, UiFormatters & form validation tests
 └── util/
-    ├── PayloadParserTest.kt
-    └── RelativeTimeFormatterTest.kt
+    ├── PayloadParserTest.kt          # BTHome v2, Shelly, Flic, TLV & rule-matching tests
+    └── RelativeTimeFormatterTest.kt  # Relative time formatting tests
 ```
 
 ---
@@ -168,28 +206,28 @@ app/src/test/java/com/antigravity/blemonitor/
 ### 4. Extending the App
 
 #### Adding a New BLE Button or Sensor Profile
-1. Add a new enum entry to `DeviceProfile` in `data/Models.kt` and return its assignable event labels in `availableTriggerEvents(...)`.
-2. Add auto-detection heuristics in `PayloadParser.detectDeviceProfile(...)` and payload decoding/classification in `PayloadParser.classifyEvent(...)`.
+1. Add a new enum entry to `DeviceProfile` in `data/DeviceModels.kt` and return its assignable event labels in `availableTriggerEvents(...)`.
+2. Add auto-detection heuristics and payload decoding/classification in `util/PayloadClassifier.kt` (and `util/BtHomeObjectDecoders.kt` if BTHome v2).
 3. Add unit tests in `util/PayloadParserTest.kt` using synthetic `BlePayloadSnapshot` fixtures.
 
 #### Adding a New Action Target (e.g., Webhook, Home Assistant, Android Intent)
-1. Add a new value to `ButtonActionType` and optional configuration fields to `ButtonActionConfig` in `data/Models.kt` (keep default values for backward compatibility).
-2. Serialize/deserialize the new fields inside `MonitorStorage.kt` (`eventActions` JSON object).
-3. Add editor controls for the new `ButtonActionType` in `ButtonEventActionEditorCard` (`ui/TogglUi.kt`).
-4. Dispatch the new action from `TogglActionHandler.handleEvent(...)` (or generalize it into an `ActionDispatcher` invoked by both `BleBackgroundScanReceiver` and `Flic2Controller`).
+1. Add a new value to `ButtonActionType` and optional configuration fields to `ButtonActionConfig` in `data/DeviceModels.kt` (keep default values for backward compatibility).
+2. Serialize/deserialize the new fields inside `data/WatchedDeviceCodec.kt` (`eventActions` JSON object).
+3. Add editor controls for the new `ButtonActionType` in `ui/components/ButtonActionEditors.kt`.
+4. Dispatch the new action from `toggl/TogglActionHandler.kt` (or generalize it into an `ActionDispatcher` invoked by both `BleBackgroundScanReceiver` and `Flic2EventDispatcher`).
 5. Return a short status string so it is automatically saved to `BleRecordedEvent.actionSummary` and shown in both the Events log and the 5-second notification.
 
 #### Persistence & Migration Rules
-- All persisted files live in `context.filesDir` and use atomic temp-file writes (`atomicWrite`):
+- All persisted files live in `context.filesDir` and use atomic temp-file writes (`util/AtomicFileStore.kt`):
   - `watched_devices_v1.json`
   - `recorded_events_v1.json` (capped at `2,000` events)
   - `toggl_config_v1.json`
   - `toggl_queue_v1.json`
-- Always keep JSON schema changes additive with sensible defaults and migration fallbacks on load (see `MonitorStorage.loadWatchedDevicesLocked` for the v1.4/v1.5 → v1.6 `eventActions` migration pattern).
+- Always keep JSON schema changes additive with sensible defaults and migration fallbacks on load (see `WatchedDeviceCodec` for the v1.4/v1.5 → v1.6 `eventActions` migration pattern).
 
 #### Important Platform & SDK Constraints for Agents
 - **Kotlin 1.9.24:** Do **not** use `continue` or `break` inside inline lambdas (e.g., `optString(...).ifBlank { continue }` fails compilation). Use explicit `val x = ...; if (x.isBlank()) continue`.
-- **Android 14/15 `connectedDevice` Foreground Service:** `Flic2ForegroundService` requires `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_CONNECTED_DEVICE` and `android:foregroundServiceType="connectedDevice"`. Always wrap `ContextCompat.startForegroundService(...)` in `runCatching { ... }` because Android 12+/14+/15 can throw `ForegroundServiceStartNotAllowedException` or `SecurityException` if launched from background without `BLUETOOTH_CONNECT`.
+- **Android 14/15 `connectedDevice` Foreground Service:** `Flic2ForegroundService` requires `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_CONNECTED_DEVICE` and `android:foregroundServiceType="connectedDevice"`. Always handle `SecurityException` and `IllegalStateException` around `ContextCompat.startForegroundService(...)` and log via `AppLogger`.
 - **System BroadcastReceivers (API 34+):** Register dynamic receivers like `BluetoothAdapter.ACTION_STATE_CHANGED` with `ContextCompat.registerReceiver(..., ContextCompat.RECEIVER_EXPORTED)`.
 - **`flic2lib-android` threading & signatures:**
   - Initialize `Flic2Manager.initAndGetInstance(appContext, Handler(Looper.getMainLooper()))` on the main looper.

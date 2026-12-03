@@ -8,7 +8,6 @@ import com.antigravity.blemonitor.flic.Flic2Controller
  * whenever the app process starts (including after reboot or Bluetooth toggle).
  */
 class BleMonitorApplication : Application() {
-
     override fun onCreate() {
         super.onCreate()
         Flic2Controller.init(this)

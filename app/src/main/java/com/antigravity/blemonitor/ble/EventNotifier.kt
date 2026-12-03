@@ -2,6 +2,7 @@ package com.antigravity.blemonitor.ble
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -16,16 +17,19 @@ import com.antigravity.blemonitor.MainActivity
 import com.antigravity.blemonitor.R
 import com.antigravity.blemonitor.data.BleRecordedEvent
 import com.antigravity.blemonitor.data.WatchedDevice
+import com.antigravity.blemonitor.util.AppLogger
 
 /**
  * Posts brief (5-second auto-dismissing) system notifications when a watched BLE
  * device triggers an event and the user has enabled notifications for that device.
  */
 object EventNotifier {
-
     const val CHANNEL_ID = "ble_event_alerts"
     const val EXTRA_EVENT_ID = "com.antigravity.blemonitor.extra.EVENT_ID"
     const val AUTO_DISMISS_MS = 5_000L
+
+    private const val TAG = "EventNotifier"
+    private const val TEST_NOTIFICATION_ID = 909_090
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -38,33 +42,47 @@ object EventNotifier {
         }
     }
 
-    fun formatTitle(actionLabel: String, deviceDisplayName: String): String {
-        return "$actionLabel on $deviceDisplayName"
+    fun formatTitle(
+        actionLabel: String,
+        deviceDisplayName: String
+    ): String = "$actionLabel on $deviceDisplayName"
+
+    fun shouldNotify(
+        rule: WatchedDevice,
+        detectedEvent: String,
+        isNewEvent: Boolean
+    ): Boolean {
+        if (!isNewEvent || !rule.notifyOnEvent) return false
+        val isBeacon = detectedEvent.startsWith("Beacon", ignoreCase = true)
+        return !(rule.notifyIgnoreBeacons && isBeacon)
     }
 
-    fun shouldNotify(rule: WatchedDevice, detectedEvent: String, isNewEvent: Boolean): Boolean {
-        if (!isNewEvent || !rule.notifyOnEvent) return false
-        if (rule.notifyIgnoreBeacons && detectedEvent.startsWith("Beacon", ignoreCase = true)) {
-            return false
-        }
-        return true
+    fun formatBody(event: BleRecordedEvent): String {
+        event.actionSummary?.takeIf { it.isNotBlank() }?.let { return it }
+        val parts =
+            listOfNotNull(
+                event.detectedEventDetail?.takeIf { it.isNotBlank() },
+                if (event.rssi != 0) "${event.rssi} dBm" else null
+            )
+        return if (parts.isNotEmpty()) parts.joinToString(" • ") else event.source
     }
 
     fun ensureChannel(context: Context) {
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            ?: return
-        val existing = manager.getNotificationChannel(CHANNEL_ID)
-        if (existing != null) return
+        val manager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
 
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "BLE Device Events",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Brief 5-second alerts when a watched BLE device action is detected."
-            enableVibration(true)
-            setShowBadge(false)
-        }
+        val channel =
+            NotificationChannel(
+                CHANNEL_ID,
+                "BLE Device Events",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Brief 5-second alerts when a watched BLE device action is detected."
+                enableVibration(true)
+                setShowBadge(false)
+            }
         manager.createNotificationChannel(channel)
     }
 
@@ -78,68 +96,71 @@ object EventNotifier {
         ensureChannel(context)
 
         val displayName = rule.displayName.ifBlank { event.deviceName }
-        val title = formatTitle(event.detectedEvent, displayName)
-        val body = buildString {
-            if (!event.actionSummary.isNullOrBlank()) {
-                append(event.actionSummary)
-            } else if (!event.detectedEventDetail.isNullOrBlank()) {
-                append(event.detectedEventDetail)
-                if (event.rssi != 0) {
-                    append(" • ")
-                    append("${event.rssi} dBm")
-                }
-            } else if (event.rssi != 0) {
-                append("${event.rssi} dBm")
-            } else {
-                append(event.source)
-            }
-        }
-
-        val tapIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_EVENT_ID, event.id)
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            rule.id.hashCode(),
-            tapIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification_ble)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setAutoCancel(true)
-            .setTimeoutAfter(AUTO_DISMISS_MS)
-            .setContentIntent(pendingIntent)
-            .build()
-
-        runCatching {
-            NotificationManagerCompat.from(context).notify(rule.id.hashCode(), notification)
-        }
+        val pendingIntent = buildTapPendingIntent(context, rule.id.hashCode(), event.id)
+        val notification =
+            baseBuilder(context, formatTitle(event.detectedEvent, displayName))
+                .setContentText(formatBody(event))
+                .setContentIntent(pendingIntent)
+                .build()
+        notifySafely(context, rule.id.hashCode(), notification)
     }
 
     @SuppressLint("MissingPermission")
-    fun showTestNotification(context: Context, deviceDisplayName: String) {
+    fun showTestNotification(
+        context: Context,
+        deviceDisplayName: String
+    ) {
         if (!hasNotificationPermission(context)) return
         ensureChannel(context)
 
         val title = formatTitle("Single Press", deviceDisplayName.ifBlank { "Watched Device" })
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val notification =
+            baseBuilder(context, title)
+                .setContentText("Test alert — disappears automatically after 5 seconds")
+                .build()
+        notifySafely(context, TEST_NOTIFICATION_ID, notification)
+    }
+
+    private fun buildTapPendingIntent(
+        context: Context,
+        requestCode: Int,
+        eventId: String
+    ): PendingIntent {
+        val tapIntent =
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_EVENT_ID, eventId)
+            }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            tapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun baseBuilder(
+        context: Context,
+        title: String
+    ): NotificationCompat.Builder =
+        NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_ble)
             .setContentTitle(title)
-            .setContentText("Test alert — disappears automatically after 5 seconds")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setAutoCancel(true)
             .setTimeoutAfter(AUTO_DISMISS_MS)
-            .build()
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(909_090, notification)
+    @SuppressLint("MissingPermission")
+    private fun notifySafely(
+        context: Context,
+        notificationId: Int,
+        notification: Notification
+    ) {
+        try {
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
+        } catch (error: SecurityException) {
+            AppLogger.w(TAG, "Notification permission denied when posting alert", error)
         }
     }
 }
