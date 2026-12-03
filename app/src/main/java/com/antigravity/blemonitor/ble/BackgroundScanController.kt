@@ -2,7 +2,6 @@ package com.antigravity.blemonitor.ble
 
 import android.annotation.SuppressLint
 import android.app.PendingIntent
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanFilter
@@ -10,16 +9,15 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.os.ParcelUuid
 import com.antigravity.blemonitor.data.MonitorStorage
-import com.antigravity.blemonitor.data.WatchedDevice
-import java.util.Locale
+import com.antigravity.blemonitor.util.AppLogger
 
-data class BackgroundScanStatus(
-    val isActive: Boolean,
-    val lowPowerRuleCount: Int,
-    val balancedRuleCount: Int,
-    val summary: String
+private data class ScanStartRequest(
+    val scanner: BluetoothLeScanner,
+    val filters: List<ScanFilter>,
+    val scanMode: Int,
+    val pendingIntent: PendingIntent,
+    val label: String
 )
 
 /**
@@ -27,184 +25,149 @@ data class BackgroundScanStatus(
  * so watched devices are detected in the background and automatically re-armed after boot.
  */
 object BackgroundScanController {
-
     const val ACTION_BACKGROUND_SCAN_RESULT =
         "com.antigravity.blemonitor.action.BACKGROUND_SCAN_RESULT"
 
+    private const val TAG = "BackgroundScanController"
     private const val REQ_LOW_POWER = 1001
     private const val REQ_BALANCED = 1002
+
+    fun normalizeUuid(raw: String): String? = BackgroundScanPlanner.normalizeUuid(raw)
 
     @SuppressLint("MissingPermission")
     fun syncScans(context: Context): BackgroundScanStatus {
         val appContext = context.applicationContext
-        val scannerManager = BleScannerManager(appContext)
-        val storage = MonitorStorage.getInstance(appContext)
-        val enabledDevices = storage.getWatchedDevices().filter {
-            it.enabled && !it.isFlic2Paired && it.hasValidFilter()
-        }
-
-        if (!scannerManager.isBleSupported()) {
-            return BackgroundScanStatus(false, 0, 0, "BLE unsupported")
-        }
-        if (!scannerManager.hasScanPermission()) {
-            return BackgroundScanStatus(false, 0, 0, "Bluetooth scan permission needed")
-        }
-
-        val btManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val scanner = btManager?.adapter?.bluetoothLeScanner
-        if (!scannerManager.isBluetoothEnabled() || scanner == null) {
-            return BackgroundScanStatus(false, 0, 0, "Bluetooth off — will re-arm when enabled")
-        }
-
-        val lowPowerDevices = enabledDevices.filter { it.useLowPowerScan }
-        val balancedDevices = enabledDevices.filter { !it.useLowPowerScan }
-
-        val lowPowerFilters = lowPowerDevices.mapNotNull(::buildScanFilter)
-        val balancedFilters = balancedDevices.mapNotNull(::buildScanFilter)
-
-        val lowPowerPi = createPendingIntent(appContext, REQ_LOW_POWER)
+        val scanner = resolveReadyScanner(appContext) ?: return unavailableStatus(appContext)
+        val plan =
+            BackgroundScanPlanner.planPassiveScans(
+                MonitorStorage.getInstance(appContext).getWatchedDevices()
+            )
+        val lowFilters = plan.lowPowerDevices.mapNotNull(ScanFilterBuilder::build)
+        val balancedFilters = plan.balancedDevices.mapNotNull(ScanFilterBuilder::build)
+        val lowPi = createPendingIntent(appContext, REQ_LOW_POWER)
         val balancedPi = createPendingIntent(appContext, REQ_BALANCED)
+        stopSafely(scanner, lowPi)
+        stopSafely(scanner, balancedPi)
 
-        // Always stop existing registrations first so removed/edited filters are replaced cleanly
-        runCatching { scanner.stopScan(lowPowerPi) }
-        runCatching { scanner.stopScan(balancedPi) }
-
-        if (lowPowerFilters.isEmpty() && balancedFilters.isEmpty()) {
+        if (lowFilters.isEmpty() && balancedFilters.isEmpty()) {
             return BackgroundScanStatus(false, 0, 0, "No active watched devices")
         }
+        return startPlannedScans(scanner, lowFilters, balancedFilters, lowPi, balancedPi)
+    }
 
-        var lowPowerStarted = false
-        var balancedStarted = false
+    private fun startPlannedScans(
+        scanner: BluetoothLeScanner,
+        lowFilters: List<ScanFilter>,
+        balancedFilters: List<ScanFilter>,
+        lowPi: PendingIntent,
+        balancedPi: PendingIntent
+    ): BackgroundScanStatus {
         val errors = mutableListOf<String>()
-
-        if (lowPowerFilters.isNotEmpty()) {
-            val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-                .setReportDelay(0L)
-                .build()
-            val code = runCatching {
-                scanner.startScan(lowPowerFilters, settings, lowPowerPi)
-            }.getOrElse {
-                errors.add(it.message ?: "Low power start error")
-                -1
-            }
-            if (code == 0) {
-                lowPowerStarted = true
-            } else if (code > 0) {
-                errors.add("Low power scan error $code")
-            }
-        }
-
-        if (balancedFilters.isNotEmpty()) {
-            val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-                .setReportDelay(0L)
-                .build()
-            val code = runCatching {
-                scanner.startScan(balancedFilters, settings, balancedPi)
-            }.getOrElse {
-                errors.add(it.message ?: "Balanced start error")
-                -1
-            }
-            if (code == 0) {
-                balancedStarted = true
-            } else if (code > 0) {
-                errors.add("Balanced scan error $code")
-            }
-        }
-
-        val activeLow = if (lowPowerStarted) lowPowerFilters.size else 0
-        val activeBal = if (balancedStarted) balancedFilters.size else 0
-        val isActive = activeLow > 0 || activeBal > 0
-
-        val summary = when {
-            errors.isNotEmpty() && !isActive -> "Background scan failed: ${errors.joinToString("; ")}"
-            activeLow > 0 && activeBal > 0 ->
-                "Watching ${activeLow + activeBal} devices ($activeLow Low Power, $activeBal Balanced)"
-            activeLow > 0 ->
-                "Watching $activeLow ${if (activeLow == 1) "device" else "devices"} • Low Power"
-            activeBal > 0 ->
-                "Watching $activeBal ${if (activeBal == 1) "device" else "devices"} • Balanced"
-            else -> "No active watched devices"
-        }
-
-        return BackgroundScanStatus(
-            isActive = isActive,
-            lowPowerRuleCount = activeLow,
-            balancedRuleCount = activeBal,
-            summary = summary
+        val lowMode = ScanSettings.SCAN_MODE_LOW_POWER
+        val balMode = ScanSettings.SCAN_MODE_BALANCED
+        val lowReq = ScanStartRequest(scanner, lowFilters, lowMode, lowPi, "Low power")
+        val balReq = ScanStartRequest(scanner, balancedFilters, balMode, balancedPi, "Balanced")
+        val lowStarted = startGroup(lowReq, errors)
+        val balStarted = startGroup(balReq, errors)
+        return BackgroundScanPlanner.buildStatus(
+            activeLow = if (lowStarted) lowFilters.size else 0,
+            activeBalanced = if (balStarted) balancedFilters.size else 0,
+            errors = errors
         )
     }
 
-    fun normalizeUuid(raw: String): String? {
-        val trimmed = raw.trim().lowercase(Locale.US)
-        if (trimmed.isEmpty()) return null
-        val expanded = when (trimmed.length) {
-            4 -> "0000$trimmed-0000-1000-8000-00805f9b34fb"
-            8 -> "$trimmed-0000-1000-8000-00805f9b34fb"
-            else -> trimmed
-        }
-        return runCatching { ParcelUuid.fromString(expanded).uuid.toString().lowercase(Locale.US) }.getOrNull()
+    private fun resolveReadyScanner(appContext: Context): BluetoothLeScanner? {
+        val manager = BleScannerManager(appContext)
+        val ready =
+            manager.isBleSupported() &&
+                manager.hasScanPermission() &&
+                manager.isBluetoothEnabled()
+        if (!ready) return null
+        val btManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        return btManager?.adapter?.bluetoothLeScanner
     }
 
-    private fun buildScanFilter(device: WatchedDevice): ScanFilter? {
-        val builder = ScanFilter.Builder()
-        var hasCondition = false
-
-        if (device.matchAddress) {
-            val upper = device.address.trim().uppercase(Locale.US)
-            if (BluetoothAdapter.checkBluetoothAddress(upper)) {
-                builder.setDeviceAddress(upper)
-                hasCondition = true
+    private fun unavailableStatus(appContext: Context): BackgroundScanStatus {
+        val manager = BleScannerManager(appContext)
+        val summary =
+            when {
+                !manager.isBleSupported() -> "BLE unsupported"
+                !manager.hasScanPermission() -> "Bluetooth scan permission needed"
+                else -> "Bluetooth off — will re-arm when enabled"
             }
-        }
-
-        if (device.matchName && !device.name.isNullOrBlank()) {
-            builder.setDeviceName(device.name.trim())
-            hasCondition = true
-        }
-
-        if (device.matchServiceDataUuid && !device.serviceDataUuid.isNullOrBlank()) {
-            val normalized = normalizeUuid(device.serviceDataUuid)
-            if (normalized != null) {
-                runCatching {
-                    builder.setServiceData(
-                        ParcelUuid.fromString(normalized),
-                        byteArrayOf(),
-                        byteArrayOf()
-                    )
-                    hasCondition = true
-                }
-            }
-        }
-
-        if (device.matchManufacturerId && device.manufacturerId != null && device.manufacturerId >= 0) {
-            runCatching {
-                builder.setManufacturerData(
-                    device.manufacturerId,
-                    byteArrayOf(),
-                    byteArrayOf()
-                )
-                hasCondition = true
-            }
-        }
-
-        return if (hasCondition) builder.build() else null
+        return BackgroundScanStatus(false, 0, 0, summary)
     }
 
-    private fun createPendingIntent(context: Context, requestCode: Int): PendingIntent {
-        val intent = Intent(context, BleBackgroundScanReceiver::class.java).apply {
-            action = ACTION_BACKGROUND_SCAN_RESULT
+    @SuppressLint("MissingPermission")
+    private fun startGroup(
+        request: ScanStartRequest,
+        errors: MutableList<String>
+    ): Boolean {
+        if (request.filters.isEmpty()) return false
+        return try {
+            val settings = buildScanSettings(request.scanMode)
+            val code = request.scanner.startScan(request.filters, settings, request.pendingIntent)
+            if (code == 0) true else recordError(errors, "${request.label} scan error $code")
+        } catch (error: SecurityException) {
+            logAndRecordError(errors, "${request.label} permission denied", error)
+        } catch (error: IllegalStateException) {
+            logAndRecordError(errors, "${request.label} start error", error)
         }
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
+    }
+
+    private fun buildScanSettings(scanMode: Int): ScanSettings =
+        ScanSettings.Builder()
+            .setScanMode(scanMode)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+            .setReportDelay(0L)
+            .build()
+
+    private fun logAndRecordError(
+        errors: MutableList<String>,
+        fallback: String,
+        error: Exception
+    ): Boolean {
+        AppLogger.w(TAG, fallback, error)
+        return recordError(errors, error.message ?: fallback)
+    }
+
+    private fun recordError(
+        errors: MutableList<String>,
+        message: String
+    ): Boolean {
+        errors.add(message)
+        return false
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopSafely(
+        scanner: BluetoothLeScanner,
+        pendingIntent: PendingIntent
+    ) {
+        try {
+            scanner.stopScan(pendingIntent)
+        } catch (error: SecurityException) {
+            AppLogger.w(TAG, "Unable to stop background scan (permission)", error)
+        } catch (error: IllegalStateException) {
+            AppLogger.w(TAG, "Unable to stop background scan (adapter state)", error)
         }
+    }
+
+    private fun createPendingIntent(
+        context: Context,
+        requestCode: Int
+    ): PendingIntent {
+        val intent =
+            Intent(context, BleBackgroundScanReceiver::class.java).apply {
+                action = ACTION_BACKGROUND_SCAN_RESULT
+            }
+        val flags =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
         return PendingIntent.getBroadcast(context, requestCode, intent, flags)
     }
 }

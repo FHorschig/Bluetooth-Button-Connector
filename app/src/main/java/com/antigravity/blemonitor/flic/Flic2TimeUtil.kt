@@ -4,7 +4,6 @@ package com.antigravity.blemonitor.flic
  * Pure Kotlin helpers for Flic 2 event classification and queued-event timestamp calculation.
  */
 object Flic2TimeUtil {
-
     private const val MAX_QUEUED_AGE_MS = 30L * 24L * 60L * 60L * 1_000L // 30 days sanity bound
 
     /**

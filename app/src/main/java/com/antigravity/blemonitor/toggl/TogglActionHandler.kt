@@ -6,60 +6,43 @@ import android.net.NetworkCapabilities
 import com.antigravity.blemonitor.data.BleRecordedEvent
 import com.antigravity.blemonitor.data.ButtonActionConfig
 import com.antigravity.blemonitor.data.ButtonActionType
+import com.antigravity.blemonitor.data.TogglStartRequest
 import com.antigravity.blemonitor.data.WatchedDevice
+import java.util.Locale
 
 /**
  * Resolves per-button-press action bindings on a [WatchedDevice] and executes offline-first
- * Toggl Track timer start/stop operations with per-press description, project, tags, and billable params.
+ * Toggl Track timer start/stop operations.
  */
 object TogglActionHandler {
+    // Keep Shelly "Hold Press" (0x80) and "Long Press" (0x04) distinct so holding an
+    // SBBT-002C doesn't fire a Long Press action twice (on hold AND on release).
+    private val EVENT_ALIASES: Map<String, List<String>> =
+        mapOf(
+            "single click" to listOf("Single Press"),
+            "single press" to listOf("Single Press", "Single Click"),
+            "press" to listOf("Single Press", "Single Click"),
+            "double click" to listOf("Double Press"),
+            "double press" to listOf("Double Click"),
+            "hold" to listOf("Long Press"),
+            "long press" to listOf("Hold"),
+            "hold press (legacy)" to listOf("Hold Press")
+        )
 
-    /**
-     * Finds the [ButtonActionConfig] assigned to [detectedEvent] on [rule], supporting
-     * exact case-insensitive matches, press/click synonyms (e.g. Hold <-> Long Press),
-     * and the optional "Any Event" fallback (excluding periodic beacons).
-     */
+    private val RAW_EDGE_EVENTS = setOf("button down", "button up")
+
     fun resolveActionConfig(
         rule: WatchedDevice,
         detectedEvent: String
     ): ButtonActionConfig? {
         if (rule.eventActions.isEmpty()) return null
+        findActiveBinding(rule, detectedEvent)?.let { return it }
 
-        fun findKey(key: String): ButtonActionConfig? {
-            return rule.eventActions.entries.firstOrNull {
-                it.key.equals(key, ignoreCase = true)
-            }?.value?.takeIf { it.actionType != ButtonActionType.NONE }
-        }
-
-        // 1. Direct match
-        findKey(detectedEvent)?.let { return it }
-
-        // 2. Synonyms across button families / firmware variants
-        // Note: Keep Shelly "Hold Press" (0x80) and "Long Press" (0x04) distinct so holding an
-        // SBBT-002C doesn't accidentally fire a Long Press action twice (on hold AND on release).
-        val aliases = when {
-            detectedEvent.equals("Single Click", ignoreCase = true) -> listOf("Single Press")
-            detectedEvent.equals("Single Press", ignoreCase = true) ||
-                detectedEvent.equals("Press", ignoreCase = true) -> listOf("Single Press", "Single Click")
-            detectedEvent.equals("Double Click", ignoreCase = true) -> listOf("Double Press")
-            detectedEvent.equals("Double Press", ignoreCase = true) -> listOf("Double Click")
-            detectedEvent.equals("Hold", ignoreCase = true) -> listOf("Long Press")
-            detectedEvent.equals("Long Press", ignoreCase = true) -> listOf("Hold")
-            detectedEvent.equals("Hold Press (Legacy)", ignoreCase = true) -> listOf("Hold Press")
-            else -> emptyList()
-        }
+        val aliases = EVENT_ALIASES[detectedEvent.lowercase(Locale.US)].orEmpty()
         for (alias in aliases) {
-            findKey(alias)?.let { return it }
+            findActiveBinding(rule, alias)?.let { return it }
         }
-
-        // 3. Wildcard fallback (never trigger on periodic beacons or raw Button Down/Up edges)
-        val isRawEdge = detectedEvent.equals("Button Down", ignoreCase = true) ||
-            detectedEvent.equals("Button Up", ignoreCase = true)
-        if (!isRawEdge && !detectedEvent.startsWith("Beacon", ignoreCase = true)) {
-            findKey("Any Event")?.let { return it }
-        }
-
-        return null
+        return resolveWildcardBinding(rule, detectedEvent)
     }
 
     fun handleEvent(
@@ -68,57 +51,106 @@ object TogglActionHandler {
         event: BleRecordedEvent
     ): String? {
         val actionConfig = resolveActionConfig(rule, event.detectedEvent) ?: return null
-
         val store = TogglQueueStore.getInstance(context)
+        val workspaceId =
+            resolveConfiguredWorkspaceId(store)
+                ?: return "Toggl not configured (add API token)"
+        val syncSuffix = if (isNetworkAvailable(context)) "syncing" else "offline, queued"
+        return dispatchAction(context, store, workspaceId, actionConfig, event to syncSuffix)
+    }
+
+    private fun resolveConfiguredWorkspaceId(store: TogglQueueStore): Long? {
         val config = store.getConfig()
-        val workspaceId = config.defaultWorkspaceId
-        if (!config.isConfigured || workspaceId == null) {
-            return "Toggl not configured (add API token)"
+        return if (config.isConfigured) config.defaultWorkspaceId else null
+    }
+
+    private fun dispatchAction(
+        context: Context,
+        store: TogglQueueStore,
+        workspaceId: Long,
+        actionConfig: ButtonActionConfig,
+        eventAndSuffix: Pair<BleRecordedEvent, String>
+    ): String? =
+        when (actionConfig.actionType) {
+            ButtonActionType.NONE -> null
+            ButtonActionType.TOGGL_START ->
+                enqueueStartAction(context, store, workspaceId, actionConfig, eventAndSuffix)
+            ButtonActionType.TOGGL_STOP ->
+                enqueueStopAction(
+                    context,
+                    store,
+                    workspaceId,
+                    eventAndSuffix.first.timestampEpochMs,
+                    eventAndSuffix.second
+                )
         }
 
-        val online = isNetworkAvailable(context)
-        val syncSuffix = if (online) "syncing" else "offline, queued"
+    private fun findActiveBinding(
+        rule: WatchedDevice,
+        key: String
+    ): ButtonActionConfig? =
+        rule.eventActions.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+            ?.value?.takeIf { it.actionType != ButtonActionType.NONE }
 
-        return when (actionConfig.actionType) {
-            ButtonActionType.NONE -> null
+    private fun resolveWildcardBinding(
+        rule: WatchedDevice,
+        detectedEvent: String
+    ): ButtonActionConfig? {
+        val lower = detectedEvent.lowercase(Locale.US)
+        if (lower in RAW_EDGE_EVENTS || lower.startsWith("beacon")) return null
+        return findActiveBinding(rule, "Any Event")
+    }
 
-            ButtonActionType.TOGGL_START -> {
-                val desc = actionConfig.togglDescription.trim()
-                store.enqueueStart(
-                    workspaceId = workspaceId,
-                    description = desc,
-                    projectId = actionConfig.togglProjectId,
-                    tags = actionConfig.togglTags,
-                    billable = actionConfig.togglBillable,
-                    startEpochMs = event.timestampEpochMs
-                )
-                TogglSyncWorker.scheduleSync(context)
-                val label = desc.ifBlank { actionConfig.togglProjectName ?: "timer" }
-                val tagSuffix = if (actionConfig.togglTags.isNotEmpty()) {
-                    " [${actionConfig.togglTags.joinToString(", ")}]"
-                } else ""
-                "Toggl: Started '$label'$tagSuffix ($syncSuffix)"
+    private fun enqueueStartAction(
+        context: Context,
+        store: TogglQueueStore,
+        workspaceId: Long,
+        actionConfig: ButtonActionConfig,
+        eventAndSuffix: Pair<BleRecordedEvent, String>
+    ): String {
+        val (event, syncSuffix) = eventAndSuffix
+        val desc = actionConfig.togglDescription.trim()
+        store.enqueueStart(
+            TogglStartRequest(
+                workspaceId = workspaceId,
+                description = desc,
+                projectId = actionConfig.togglProjectId,
+                tags = actionConfig.togglTags,
+                billable = actionConfig.togglBillable,
+                startEpochMs = event.timestampEpochMs
+            )
+        )
+        TogglSyncWorker.scheduleSync(context)
+        val label = desc.ifBlank { actionConfig.togglProjectName ?: "timer" }
+        val tagSuffix =
+            if (actionConfig.togglTags.isNotEmpty()) {
+                " [${actionConfig.togglTags.joinToString(", ")}]"
+            } else {
+                ""
             }
+        return "Toggl: Started '$label'$tagSuffix ($syncSuffix)"
+    }
 
-            ButtonActionType.TOGGL_STOP -> {
-                val elapsedSec = store.enqueueStop(
-                    workspaceId = workspaceId,
-                    stopEpochMs = event.timestampEpochMs
-                )
-                TogglSyncWorker.scheduleSync(context)
-                if (elapsedSec != null) {
-                    val dur = TogglQueueReducer.formatDurationBrief(elapsedSec)
-                    "Toggl: Stopped ($dur, $syncSuffix)"
-                } else {
-                    "Toggl: Stop tracking ($syncSuffix)"
-                }
-            }
+    private fun enqueueStopAction(
+        context: Context,
+        store: TogglQueueStore,
+        workspaceId: Long,
+        stopEpochMs: Long,
+        syncSuffix: String
+    ): String {
+        val elapsedSec = store.enqueueStop(workspaceId, stopEpochMs)
+        TogglSyncWorker.scheduleSync(context)
+        return if (elapsedSec != null) {
+            "Toggl: Stopped (${TogglQueueReducer.formatDurationBrief(elapsedSec)}, $syncSuffix)"
+        } else {
+            "Toggl: Stop tracking ($syncSuffix)"
         }
     }
 
     private fun isNetworkAvailable(context: Context): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
+        val cm =
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
         val active = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
